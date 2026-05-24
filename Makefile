@@ -12,10 +12,22 @@ all: $(BIN)
 $(BIN): $(OBJ)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
 
-%.o: %.c gol.h
+main.o: main.c gol.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
+gol.o: gol.c gol.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+gol_base.o: gol_base.c gol_base.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+check: check.c gol.o
+	$(CC) $(CFLAGS) check.c gol.o -lpthread -o $@
+
+validate: validate.c gol.o gol_base.o
+	$(CC) $(CFLAGS) validate.c gol.o gol_base.o -lpthread -o $@
+
 clean:
-	rm -f $(OBJ) $(BIN)
+	rm -f $(OBJ) gol_base.o $(BIN) check validate
 
 .PHONY: all clean
