@@ -1,7 +1,7 @@
 CC      ?= cc
 CFLAGS  ?= -O3 -Wall -Wextra -mavx2
 LDFLAGS ?=
-LDLIBS  ?= -lX11 -lpthread
+LDLIBS  ?= -lX11
 
 SRC = main.c gol.c
 OBJ = $(SRC:.c=.o)
@@ -25,7 +25,7 @@ check: check.c gol.o
 	$(CC) $(CFLAGS) check.c gol.o -lpthread -o $@
 
 validate: validate.c gol.o gol_base.o
-	$(CC) $(CFLAGS) validate.c gol.o gol_base.o -lpthread -o $@
+	$(CC) $(CFLAGS) validate.c gol.o gol_base.o -o $@
 
 clean:
 	rm -f $(OBJ) gol_base.o $(BIN) check validate

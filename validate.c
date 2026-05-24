@@ -16,17 +16,17 @@ static void fill_random(uint8_t* buf, size_t n, unsigned seed, int density_inv)
         buf[i] = ((rand() % density_inv) == 0) ? 1 : 0;
 }
 
-static int run_case(size_t w, size_t h, size_t steps, size_t workers, unsigned seed)
+static int run_case(size_t w, size_t h, size_t steps, unsigned seed)
 {
-    printf("[ %4zux%-4zu steps=%-4zu workers=%zu seed=%u ] ",
-           w, h, steps, workers, seed);
+    printf("[ %4zux%-4zu steps=%-4zu seed=%u ] ",
+           w, h, steps, seed);
     fflush(stdout);
 
     uint8_t* init = (uint8_t*)malloc(w * h);
     if (!init) { printf("alloc fail\n"); return 1; }
     fill_random(init, w * h, seed, 3);
 
-    gol_t* fast = gol_new(w, h, init, workers);
+    gol_t* fast = gol_new(w, h, init);
     gol_base_t* base = gol_base_new(w, h, init);
     free(init);
     if (!fast || !base)
@@ -74,21 +74,20 @@ static int run_case(size_t w, size_t h, size_t steps, size_t workers, unsigned s
 int main(void)
 {
     int fails = 0;
-    /* Mixed sizes: small, exact block multiples, off-by-one, odd, large. */
-    fails += run_case(  1,   1,  5, 1, 1);
-    fails += run_case(  2,   2,  5, 1, 2);
-    fails += run_case( 13,   7, 30, 1, 3);
-    fails += run_case( 28,  10, 40, 1, 4);   /* exactly one block boundary (current layout) */
-    fails += run_case( 29,  10, 40, 1, 5);   /* one past */
-    fails += run_case( 56,  10, 40, 1, 6);   /* two block multiple */
-    fails += run_case( 57,  10, 40, 1, 7);
-    fails += run_case(100, 100, 30, 1, 8);
-    fails += run_case(248,  50, 30, 1, 9);   /* one bit-packed block (when applicable) */
-    fails += run_case(249,  50, 30, 1, 10);
-    fails += run_case(500, 200, 20, 1, 11);
-    fails += run_case(500, 200, 20, 4, 12);  /* multi-threaded */
-    fails += run_case(997, 257, 15, 8, 13);  /* awkward sizes + threads */
-    fails += run_case(1000, 500, 10, 8, 14);
+    fails += run_case(  1,   1,  5, 1);
+    fails += run_case(  2,   2,  5, 2);
+    fails += run_case( 13,   7, 30, 3);
+    fails += run_case( 28,  10, 40, 4);
+    fails += run_case( 29,  10, 40, 5);
+    fails += run_case( 56,  10, 40, 6);
+    fails += run_case( 57,  10, 40, 7);
+    fails += run_case(100, 100, 30, 8);
+    fails += run_case(248,  50, 30, 9);
+    fails += run_case(249,  50, 30, 10);
+    fails += run_case(500, 200, 20, 11);
+    fails += run_case(497, 200, 20, 12);
+    fails += run_case(997, 257, 15, 13);
+    fails += run_case(1000, 500, 10, 14);
     printf("\n%d failure(s)\n", fails);
     return fails ? 1 : 0;
 }
