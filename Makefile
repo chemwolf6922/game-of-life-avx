@@ -1,5 +1,5 @@
 CC      ?= cc
-CFLAGS  ?= -O3 -Wall -Wextra -msse4.1
+CFLAGS  ?= -O3 -Wall -Wextra -mavx2
 LDFLAGS ?=
 LDLIBS  ?= -lX11 -lpthread
 

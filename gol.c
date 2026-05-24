@@ -9,21 +9,24 @@
 #include <unistd.h>
 
 /**
- * @brief Each block contains The following structure
- * 
- * R: repeated values from neighboring blocks
- * Z: zero padding
- * The hight is the game height + 2 (for zero padding)
- * The width is 16, including 2 repeated values from neighboring blocks.
- * This should fit into a 128bit vector nicely. And the repetition allows for multi threaded updates without dependencies.
- * 
- * Z Z Z Z Z Z Z Z Z Z Z Z Z Z Z Z Z
- * R 0 1 2 3 4 5 6 7 8 9 A B C D E R
- * R 0 1 2 3 4 5 6 7 8 9 A B C D E R
- * R 0 1 2 3 4 5 6 7 8 9 A B C D E R
- * ...
- * Z Z Z Z Z Z Z Z Z Z Z Z Z Z Z Z Z
- * 
+ * @brief Each block is 32 bytes wide (one __m256i), holding 28 data cells.
+ *
+ * Byte layout per row:
+ *   byte 0           : external R column (mirror of left neighbour byte 30)
+ *   bytes 1..14      : 14 data cells (left half, fits in low 128-bit lane)
+ *   bytes 15, 16     : internal R columns (mirror across halves within row)
+ *   bytes 17..30     : 14 data cells (right half, fits in high 128-bit lane)
+ *   byte 31          : external R column (mirror of right neighbour byte 1)
+ *
+ * Top and bottom rows of the block are Z (zero) padding, like before.
+ *
+ * The horizontal SIMD shift (_mm256_slli_si256/_mm256_srli_si256) is
+ * lane-confined per 128-bit half. That is exactly the property we need:
+ * the left half and the right half each see their own R columns at byte 0
+ * and byte 15 (low lane) / byte 16 and byte 31 (high lane). The internal R
+ * columns at bytes 15 and 16 carry the cross-half data so the kernel can
+ * compute correct 8-neighbour sums for the inner data cells without
+ * crossing lanes.
  */
 typedef enum gol_phase_e
 {
@@ -62,8 +65,8 @@ gol_t* gol_new(size_t width, size_t height, const uint8_t* initial_state, size_t
 {
     if (width == 0 || height == 0)
         return NULL;
-    size_t block_count = (width + 13) / 14;
-    size_t block_size = (height + 2) * 16;
+    size_t block_count = (width + 27) / 28;
+    size_t block_size = (height + 2) * 32;
     size_t total_size = sizeof(gol_t) + block_count * block_size;
     gol_t* game = (gol_t*)malloc(total_size);
     if (!game)
@@ -90,27 +93,30 @@ gol_t* gol_new(size_t width, size_t height, const uint8_t* initial_state, size_t
     {
         uint8_t* block = game->blocks + i * block_size;
         /* Top zero-padding row */
-        memset(block, 0, 16);
+        memset(block, 0, 32);
         /* Bottom zero-padding row */
-        memset(block + (height + 1) * 16, 0, 16);
-        /* Interior rows: 14 data columns at offsets 1..14, plus R columns at 0 and 15 */
+        memset(block + (height + 1) * 32, 0, 32);
+        /* Interior rows: 14 data cols at bytes 1..14, 14 more at bytes 17..30. */
         for (size_t j = 0; j < height; j++)
         {
-            uint8_t* row = block + (j + 1) * 16;
-            /* Left repeated column (filled later by gol_update_paddings) */
-            row[0] = 0;
-            /* Right repeated column */
-            row[15] = 0;
-            for (size_t c = 0; c < 14; c++)
+            uint8_t* row = block + (j + 1) * 32;
+            /* R columns (byte 0, 15, 16, 31) start zero; sync'd by gol_update_paddings */
+            memset(row, 0, 32);
+            for (size_t c = 0; c < 28; c++)
             {
-                size_t x = i * 14 + c;
-                if (initial_state && x < width)
-                    row[c + 1] = initial_state[j * width + x] ? 1 : 0;
-                else
-                    row[c + 1] = 0;
+                size_t x = i * 28 + c;
+                if (!initial_state || x >= width)
+                    continue;
+                size_t byte_idx = (c < 14) ? (c + 1) : (c + 3);
+                row[byte_idx] = initial_state[j * width + x] ? 1 : 0;
             }
         }
     }
+
+    /* Prime the R columns so the very first gol_step sees correct neighbors
+       across block and intra-block boundaries. */
+    for (size_t i = 0; i < block_count; i++)
+        gol_update_paddings(game, i);
 
     /* Single-threaded: no pool needed. */
     if (worker_count <= 1)
@@ -232,13 +238,14 @@ int gol_get_state(const gol_t* game, uint8_t* buffer, size_t buffer_size)
         const uint8_t* block = game->blocks + i * game->block_size;
         for (size_t j = 0; j < height; j++)
         {
-            const uint8_t* row = block + (j + 1) * 16;
-            for (size_t c = 0; c < 14; c++)
+            const uint8_t* row = block + (j + 1) * 32;
+            for (size_t c = 0; c < 28; c++)
             {
-                size_t x = i * 14 + c;
+                size_t x = i * 28 + c;
                 if (x >= width)
                     break;
-                buffer[j * width + x] = row[c + 1];
+                size_t byte_idx = (c < 14) ? (c + 1) : (c + 3);
+                buffer[j * width + x] = row[byte_idx];
             }
         }
     }
@@ -248,24 +255,25 @@ int gol_get_state(const gol_t* game, uint8_t* buffer, size_t buffer_size)
 static void gol_update_block(gol_t* game, size_t block_index)
 {
     uint8_t* block = game->blocks + block_index * game->block_size;
-    __m128i prev = _mm_lddqu_si128((__m128i*)block);
-    __m128i curr = _mm_lddqu_si128((__m128i*)(block + 16));
+    __m256i prev = _mm256_loadu_si256((const __m256i*)block);
+    __m256i curr = _mm256_loadu_si256((const __m256i*)(block + 32));
     for (size_t j = 1; j <= game->height; j++)
     {
-        __m128i next = _mm_lddqu_si128((__m128i*)(block + (j + 1) * 16));
-        __m128i sum = _mm_add_epi8(_mm_add_epi8(prev, curr), next);
-        __m128i sum2 = _mm_add_epi8(sum, _mm_slli_si128(sum, 1));
-        sum2 = _mm_add_epi8(sum2, _mm_srli_si128(sum, 1));
-        sum2 = _mm_sub_epi8(sum2, curr);
-        __m128i eq2 = _mm_cmpeq_epi8(sum2, _mm_set1_epi8(2));
-        __m128i eq3 = _mm_cmpeq_epi8(sum2, _mm_set1_epi8(3));
-        __m128i alive = _mm_or_si128(eq3, _mm_and_si128(eq2, curr));
-        __m128i new_curr = _mm_and_si128(alive, _mm_set1_epi8(1));
+        __m256i next = _mm256_loadu_si256((const __m256i*)(block + (j + 1) * 32));
+        __m256i sum  = _mm256_add_epi8(_mm256_add_epi8(prev, curr), next);
+        /* Horizontal 3-sum within each 128-bit lane (lane-confined shifts). */
+        __m256i sum2 = _mm256_add_epi8(sum, _mm256_slli_si256(sum, 1));
+        sum2 = _mm256_add_epi8(sum2, _mm256_srli_si256(sum, 1));
+        sum2 = _mm256_sub_epi8(sum2, curr);              /* 8-neighbour count */
+        __m256i eq2 = _mm256_cmpeq_epi8(sum2, _mm256_set1_epi8(2));
+        __m256i eq3 = _mm256_cmpeq_epi8(sum2, _mm256_set1_epi8(3));
+        __m256i alive = _mm256_or_si256(eq3, _mm256_and_si256(eq2, curr));
+        __m256i new_curr = _mm256_and_si256(alive, _mm256_set1_epi8(1));
 
         prev = curr;
         curr = next;
 
-        _mm_storeu_si128((__m128i*)(block + j * 16), new_curr);
+        _mm256_storeu_si256((__m256i*)(block + j * 32), new_curr);
     }
 }
 
@@ -275,33 +283,50 @@ static void gol_update_paddings(gol_t* game, size_t block_index)
     size_t height = game->height;
     uint8_t* block = game->blocks + block_index * block_size;
 
+    /* Left external R column (byte 0). */
     if (block_index > 0)
     {
         const uint8_t* left = game->blocks + (block_index - 1) * block_size;
         for (size_t j = 1; j <= height; j++)
-            block[j * 16] = left[j * 16 + 14];
+            block[j * 32 + 0] = left[j * 32 + 30];
     }
     else
     {
         for (size_t j = 1; j <= height; j++)
-            block[j * 16] = 0;
+            block[j * 32 + 0] = 0;
     }
 
+    /* Internal R columns (bytes 15 and 16) mirror across the half-boundary
+       within the same row of this block. */
+    for (size_t j = 1; j <= height; j++)
+    {
+        uint8_t* row = block + j * 32;
+        row[15] = row[17];
+        row[16] = row[14];
+    }
+
+    /* Right external R column (byte 31), plus rightmost-block padding zero. */
     if (block_index + 1 < game->block_count)
     {
         const uint8_t* right = game->blocks + (block_index + 1) * block_size;
         for (size_t j = 1; j <= height; j++)
-            block[j * 16 + 15] = right[j * 16 + 1];
+            block[j * 32 + 31] = right[j * 32 + 1];
     }
     else
     {
-        /* Rightmost block: zero the first unused padding column.
-           When width % 14 == 0 this is column 15 (the R column);
-           otherwise it's the column just past the last real data column,
-           and column 15 stays 0 by induction. */
-        size_t pad_col = game->width - (game->block_count - 1) * 14 + 1;
+        /* Rightmost block: zero the first unused data byte (or byte 31 if
+           width is an exact multiple of 28). All bytes beyond it stay 0 by
+           induction. */
+        size_t real_cols = game->width - (game->block_count - 1) * 28;
+        size_t pad_byte;
+        if (real_cols >= 28)
+            pad_byte = 31;
+        else if (real_cols < 14)
+            pad_byte = real_cols + 1;
+        else
+            pad_byte = real_cols + 3;
         for (size_t j = 1; j <= height; j++)
-            block[j * 16 + pad_col] = 0;
+            block[j * 32 + pad_byte] = 0;
     }
 }
 
