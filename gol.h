@@ -26,3 +26,6 @@ void gol_free(gol_t* game);
 void gol_step(gol_t* game);
 
 int gol_get_state(const gol_t* game, uint8_t* buffer, size_t buffer_size);
+
+int gol_get_partial_state(const gol_t* game, uint8_t* buffer, size_t buffer_size,
+                      size_t x, size_t y, size_t w, size_t h);

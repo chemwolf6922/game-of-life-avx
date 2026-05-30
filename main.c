@@ -21,9 +21,20 @@ static double now_seconds(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+static int clamp_int(int v, int lo, int hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
 /* ------------------------------------------------------------------ */
 /* Window / render context                                            */
 /* ------------------------------------------------------------------ */
+
+/* Cap the rendered region to at most VIEW_MAX x VIEW_MAX cells; the
+   game itself can be arbitrarily large and we render a window into it. */
+#define VIEW_MAX 1000
 
 typedef struct {
     Display* dpy;
@@ -36,16 +47,18 @@ typedef struct {
     int      win_h;
     int      grid_w;
     int      grid_h;
+    int      view_w;      /* viewport size in cells (<= grid and <= VIEW_MAX) */
+    int      view_h;
+    int      view_x;      /* viewport origin in the grid */
+    int      view_y;
     int      scale;       /* pixels per cell */
 } render_t;
 
-static int choose_scale(int grid_w, int grid_h)
+static int choose_scale(int view_w, int view_h)
 {
-    /* Aim for a window no larger than ~900x900, but at least 1px per cell.
-       Large grids (>= 900 in either dim) render 1:1 (per-pixel). */
     const int max_dim = 900;
-    int s_w = max_dim / grid_w;
-    int s_h = max_dim / grid_h;
+    int s_w = max_dim / view_w;
+    int s_h = max_dim / view_h;
     int s = s_w < s_h ? s_w : s_h;
     if (s < 1) s = 1;
     if (s > 16) s = 16;
@@ -56,9 +69,13 @@ static int render_init(render_t* r, int grid_w, int grid_h)
 {
     r->grid_w = grid_w;
     r->grid_h = grid_h;
-    r->scale  = choose_scale(grid_w, grid_h);
-    r->win_w  = grid_w * r->scale;
-    r->win_h  = grid_h * r->scale;
+    r->view_w = grid_w < VIEW_MAX ? grid_w : VIEW_MAX;
+    r->view_h = grid_h < VIEW_MAX ? grid_h : VIEW_MAX;
+    r->view_x = 0;
+    r->view_y = 0;
+    r->scale  = choose_scale(r->view_w, r->view_h);
+    r->win_w  = r->view_w * r->scale;
+    r->win_h  = r->view_h * r->scale;
 
     r->dpy = XOpenDisplay(NULL);
     if (!r->dpy)
@@ -74,7 +91,9 @@ static int render_init(render_t* r, int grid_w, int grid_h)
                                  0, black, black);
 
     XStoreName(r->dpy, r->win, "Game of Life");
-    XSelectInput(r->dpy, r->win, ExposureMask | KeyPressMask | StructureNotifyMask);
+    XSelectInput(r->dpy, r->win,
+                 ExposureMask | KeyPressMask | StructureNotifyMask |
+                 ButtonPressMask | ButtonReleaseMask);
     XMapWindow(r->dpy, r->win);
 
     r->gc = XCreateGC(r->dpy, r->win, 0, NULL);
@@ -82,7 +101,6 @@ static int render_init(render_t* r, int grid_w, int grid_h)
     int depth = DefaultDepth(r->dpy, r->screen);
     Visual* vis = DefaultVisual(r->dpy, r->screen);
 
-    /* Allocate a 32-bpp ZPixmap image; X server will convert as needed. */
     r->pixels = (uint32_t*)malloc((size_t)r->win_w * (size_t)r->win_h * 4);
     if (!r->pixels)
     {
@@ -103,7 +121,6 @@ static void render_destroy(render_t* r)
 {
     if (r->img)
     {
-        /* XDestroyImage frees img->data (our pixels) too. */
         XDestroyImage(r->img);
         r->img = NULL;
         r->pixels = NULL;
@@ -113,14 +130,14 @@ static void render_destroy(render_t* r)
     if (r->dpy) XCloseDisplay(r->dpy);
 }
 
-/* Fill the pixel buffer from a grid state (1 byte per cell, row-major). */
+/* Fill the pixel buffer from a viewport-sized state buffer. */
 static void render_paint(render_t* r, const uint8_t* state)
 {
-    const uint32_t alive_color = 0x00FFFFFFu; /* white */
-    const uint32_t dead_color  = 0x00000000u; /* black */
+    const uint32_t alive_color = 0x00FFFFFFu;
+    const uint32_t dead_color  = 0x00000000u;
     int s = r->scale;
-    int w = r->grid_w;
-    int h = r->grid_h;
+    int w = r->view_w;
+    int h = r->view_h;
     int win_w = r->win_w;
 
     if (s == 1)
@@ -146,7 +163,6 @@ static void render_paint(render_t* r, const uint8_t* state)
                 for (int dx = 0; dx < s; dx++)
                     p[dx] = c;
             }
-            /* Replicate the row (s-1) more times. */
             for (int dy = 1; dy < s; dy++)
                 memcpy(row0 + (size_t)dy * win_w, row0, (size_t)win_w * 4);
         }
@@ -156,17 +172,28 @@ static void render_paint(render_t* r, const uint8_t* state)
     XFlush(r->dpy);
 }
 
-/* Drain pending X events; returns 1 if user pressed a key (quit request). */
-static int render_poll_events(render_t* r)
+static void fetch_view(const gol_t* game, const render_t* r, uint8_t* state)
 {
-    int quit = 0;
-    while (XPending(r->dpy))
-    {
-        XEvent ev;
-        XNextEvent(r->dpy, &ev);
-        if (ev.type == KeyPress) quit = 1;
-    }
-    return quit;
+    gol_get_partial_state(game, state, (size_t)r->view_w * (size_t)r->view_h,
+                          (size_t)r->view_x, (size_t)r->view_y,
+                          (size_t)r->view_w, (size_t)r->view_h);
+}
+
+/* Apply a drag delta (in window pixels) to the viewport, clamped.
+   Returns 1 if the viewport actually moved. */
+static int apply_drag(render_t* r, int dx_px, int dy_px, int vx0, int vy0)
+{
+    /* Dragging right reveals cells to the left -> view origin moves left. */
+    int dx_cells = dx_px / r->scale;
+    int dy_cells = dy_px / r->scale;
+    int max_x = r->grid_w - r->view_w;
+    int max_y = r->grid_h - r->view_h;
+    int new_x = clamp_int(vx0 - dx_cells, 0, max_x);
+    int new_y = clamp_int(vy0 - dy_cells, 0, max_y);
+    if (new_x == r->view_x && new_y == r->view_y) return 0;
+    r->view_x = new_x;
+    r->view_y = new_y;
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -191,8 +218,10 @@ static void usage(const char* prog)
         "  -t FRAMES  speed-test mode: run FRAMES steps as fast as\n"
         "             possible, render only the final state, print FPS.\n"
         "             Without -t, runs in normal mode at ~2 steps/sec,\n"
-        "             rendering every frame. Press any key to quit.\n",
-        prog);
+        "             rendering every frame. Press any key to quit.\n"
+        "  Render is capped to %dx%d cells; drag with left mouse button\n"
+        "  to pan the viewport on larger grids.\n",
+        prog, VIEW_MAX, VIEW_MAX);
 }
 
 /* ------------------------------------------------------------------ */
@@ -262,7 +291,7 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    uint8_t* state = (uint8_t*)malloc(width * height);
+    uint8_t* state = (uint8_t*)malloc((size_t)r.view_w * (size_t)r.view_h);
     if (!state)
     {
         fprintf(stderr, "Out of memory for state buffer\n");
@@ -271,13 +300,17 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    printf("Grid: %zux%zu  scale: %dpx/cell  window: %dx%d  mode: %s\n",
-           width, height, r.scale, r.win_w, r.win_h,
+    printf("Grid: %zux%zu  view: %dx%d  scale: %dpx/cell  window: %dx%d  mode: %s\n",
+           width, height, r.view_w, r.view_h, r.scale, r.win_w, r.win_h,
            speed_test ? "speed-test" : "normal");
+
+    /* Drag state */
+    int dragging = 0;
+    int drag_x0 = 0, drag_y0 = 0;
+    int view_x0 = 0, view_y0 = 0;
 
     if (speed_test)
     {
-        /* Wait for the window to be ready so the final frame is visible. */
         XEvent ev;
         do { XNextEvent(r.dpy, &ev); } while (ev.type != Expose);
 
@@ -286,7 +319,7 @@ int main(int argc, char** argv)
             gol_step(game);
         double t1 = now_seconds();
 
-        gol_get_state(game, state, width * height);
+        fetch_view(game, &r, state);
         render_paint(&r, state);
 
         double dt = t1 - t0;
@@ -294,25 +327,66 @@ int main(int argc, char** argv)
         printf("Speed test: %ld frames in %.3f s => %.2f FPS  (%.2f Mcells/s)\n",
                frames_arg, dt, fps,
                fps * (double)width * (double)height / 1e6);
-        printf("Press any key in the window to exit.\n");
+        printf("Press any key in the window to exit.  Drag to pan.\n");
 
-        /* Hold the final image until user closes. */
         for (;;)
         {
             XNextEvent(r.dpy, &ev);
             if (ev.type == KeyPress) break;
-            if (ev.type == Expose)   render_paint(&r, state);
+            if (ev.type == Expose) render_paint(&r, state);
+            else if (ev.type == ButtonPress && ev.xbutton.button == Button1)
+            {
+                dragging = 1;
+                drag_x0 = ev.xbutton.x;
+                drag_y0 = ev.xbutton.y;
+                view_x0 = r.view_x;
+                view_y0 = r.view_y;
+            }
+            else if (ev.type == ButtonRelease && ev.xbutton.button == Button1 && dragging)
+            {
+                dragging = 0;
+                if (apply_drag(&r, ev.xbutton.x - drag_x0,
+                                   ev.xbutton.y - drag_y0,
+                                   view_x0, view_y0))
+                {
+                    fetch_view(game, &r, state);
+                    render_paint(&r, state);
+                }
+            }
         }
     }
     else
     {
         const double target_dt = 0.5;   /* 2 fps */
         double next_t = now_seconds();
-        for (;;)
+        int    quit = 0;
+        while (!quit)
         {
-            if (render_poll_events(&r)) break;
+            while (XPending(r.dpy))
+            {
+                XEvent ev;
+                XNextEvent(r.dpy, &ev);
+                if (ev.type == KeyPress) { quit = 1; }
+                else if (ev.type == ButtonPress && ev.xbutton.button == Button1)
+                {
+                    dragging = 1;
+                    drag_x0 = ev.xbutton.x;
+                    drag_y0 = ev.xbutton.y;
+                    view_x0 = r.view_x;
+                    view_y0 = r.view_y;
+                }
+                else if (ev.type == ButtonRelease && ev.xbutton.button == Button1 && dragging)
+                {
+                    dragging = 0;
+                    apply_drag(&r, ev.xbutton.x - drag_x0,
+                                   ev.xbutton.y - drag_y0,
+                                   view_x0, view_y0);
+                    /* Repaint at the new offset happens on the next tick. */
+                }
+            }
+            if (quit) break;
 
-            gol_get_state(game, state, width * height);
+            fetch_view(game, &r, state);
             render_paint(&r, state);
             gol_step(game);
 
@@ -322,7 +396,7 @@ int main(int argc, char** argv)
             if (sleep_s > 0)
                 usleep((useconds_t)(sleep_s * 1e6));
             else
-                next_t = now;   /* fell behind; resync */
+                next_t = now;
         }
     }
 

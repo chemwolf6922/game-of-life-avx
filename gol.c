@@ -158,6 +158,29 @@ int gol_get_state(const gol_t* game, uint8_t* buffer, size_t buffer_size)
     return 0;
 }
 
+int gol_get_partial_state(const gol_t* game, uint8_t* buffer, size_t buffer_size,
+                          size_t x, size_t y, size_t w, size_t h)
+{
+    if (!game || !buffer) return -1;
+    if (w == 0 || h == 0) return -1;
+    if (x + w > game->width || y + h > game->height) return -1;
+    if (buffer_size < w * h) return -1;
+    for (size_t yy = 0; yy < h; yy++)
+    {
+        for (size_t xx = 0; xx < w; xx++)
+        {
+            size_t gx = x + xx;
+            size_t i = gx / BLOCK_DATA;
+            size_t c = gx % BLOCK_DATA;
+            size_t k = c / LANE_DATA;
+            size_t b = (c % LANE_DATA) + 1;
+            const uint64_t* row = row_lanes_c(game->blocks + i * game->block_size, (y + yy) + 1);
+            buffer[yy * w + xx] = (uint8_t)((row[k] >> b) & 1ULL);
+        }
+    }
+    return 0;
+}
+
 /* Bit-sliced full-adder of three 1-bit inputs (a, b, c) -> (hi, lo) such that
    2*hi + lo == a + b + c at each bit position. */
 static inline void bit_add3(__m256i a, __m256i b, __m256i c,
@@ -225,7 +248,7 @@ static void gol_update_block(gol_t* game, size_t block_index)
     }
 }
 
-static void gol_update_paddings(gol_t* game, size_t block_index)
+static void gol_update_paddings(gol_t* game, size_t block_start, size_t block_end)
 {
     size_t block_size = game->block_size;
     size_t height = game->height;
