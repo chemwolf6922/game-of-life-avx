@@ -248,7 +248,7 @@ static void gol_update_block(gol_t* game, size_t block_index)
     }
 }
 
-static void gol_update_paddings(gol_t* game, size_t block_start, size_t block_end)
+static void gol_update_paddings(gol_t* game, size_t block_index)
 {
     size_t block_size = game->block_size;
     size_t height = game->height;
