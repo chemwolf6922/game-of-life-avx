@@ -196,19 +196,6 @@ static int apply_drag(render_t* r, int dx_px, int dy_px, int vx0, int vy0)
     return 1;
 }
 
-/* ------------------------------------------------------------------ */
-/* Game setup                                                         */
-/* ------------------------------------------------------------------ */
-
-static uint8_t* make_random_state(size_t width, size_t height)
-{
-    uint8_t* buf = (uint8_t*)malloc(width * height);
-    if (!buf) return NULL;
-    for (size_t i = 0; i < width * height; i++)
-        buf[i] = (rand() & 3) == 0 ? 1 : 0;   /* ~25% alive */
-    return buf;
-}
-
 static void usage(const char* prog)
 {
     fprintf(stderr,
@@ -267,19 +254,10 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    srand((unsigned)time(NULL));
-    uint8_t* init = make_random_state(width, height);
-    if (!init)
-    {
-        fprintf(stderr, "Out of memory for initial state\n");
-        return 1;
-    }
-
-    gol_t* game = gol_new(width, height, init);
-    free(init);
+    gol_t* game = gol_new_random(width, height, (uint32_t)time(NULL));
     if (!game)
     {
-        fprintf(stderr, "gol_new failed\n");
+        fprintf(stderr, "gol_new_random failed\n");
         return 1;
     }
 

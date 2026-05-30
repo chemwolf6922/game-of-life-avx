@@ -63,7 +63,10 @@ static inline const uint64_t* row_lanes_c(const uint8_t* block, size_t row_idx)
     return (const uint64_t*)(block + row_idx * ROW_BYTES);
 }
 
-gol_t* gol_new(size_t width, size_t height, const uint8_t* initial_state)
+typedef int (*cell_init_fn)(void* ctx, size_t x, size_t y);
+
+static gol_t* gol_new_with_fn(size_t width, size_t height,
+                              cell_init_fn fn, void* ctx)
 {
     if (width == 0 || height == 0)
         return NULL;
@@ -82,22 +85,19 @@ gol_t* gol_new(size_t width, size_t height, const uint8_t* initial_state)
     /* Zero all blocks (including padding rows). */
     memset(game->blocks, 0, block_count * block_size);
 
-    /* Fill data bits from initial_state. */
-    if (initial_state)
+    /* Fill data bits from the per-cell init function. */
+    for (size_t y = 0; y < height; y++)
     {
-        for (size_t y = 0; y < height; y++)
+        for (size_t x = 0; x < width; x++)
         {
-            for (size_t x = 0; x < width; x++)
-            {
-                if (!initial_state[y * width + x])
-                    continue;
-                size_t i = x / BLOCK_DATA;
-                size_t c = x % BLOCK_DATA;
-                size_t k = c / LANE_DATA;
-                size_t b = (c % LANE_DATA) + 1;
-                uint64_t* row = row_lanes(game->blocks + i * block_size, y + 1);
-                row[k] |= (1ULL << b);
-            }
+            if (!fn(ctx, x, y))
+                continue;
+            size_t i = x / BLOCK_DATA;
+            size_t c = x % BLOCK_DATA;
+            size_t k = c / LANE_DATA;
+            size_t b = (c % LANE_DATA) + 1;
+            uint64_t* row = row_lanes(game->blocks + i * block_size, y + 1);
+            row[k] |= (1ULL << b);
         }
     }
 
@@ -120,6 +120,37 @@ gol_t* gol_new(size_t width, size_t height, const uint8_t* initial_state)
         gol_update_paddings(game, i);
 
     return game;
+}
+
+typedef struct {
+    const uint8_t* buf;
+    size_t width;
+} buf_ctx_t;
+
+static int cell_from_buf(void* ctx, size_t x, size_t y)
+{
+    buf_ctx_t* c = (buf_ctx_t*)ctx;
+    return c->buf[y * c->width + x] != 0;
+}
+
+static int cell_random(void* ctx, size_t x, size_t y)
+{
+    (void)ctx; (void)x; (void)y;
+    return (rand() & 3) == 0;   /* ~25% alive */
+}
+
+gol_t* gol_new(size_t width, size_t height, const uint8_t* initial_state)
+{
+    if (!initial_state)
+        return NULL;
+    buf_ctx_t ctx = { initial_state, width };
+    return gol_new_with_fn(width, height, cell_from_buf, &ctx);
+}
+
+gol_t* gol_new_random(size_t width, size_t height, uint32_t seed)
+{
+    srand(seed);
+    return gol_new_with_fn(width, height, cell_random, NULL);
 }
 
 void gol_free(gol_t* game)

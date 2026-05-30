@@ -10,8 +10,9 @@ typedef struct gol_s gol_t;
  *
  * @param width
  * @param height
- * @param initial_state One byte per cell; non-zero means alive. Pass NULL to
- *                      start with an all-dead grid.
+ * @param initial_state One byte per cell; non-zero means alive. Must not be NULL;
+ *                      use gol_new_random for a randomly-initialised grid without
+ *                      materialising a width*height byte buffer.
  * @return gol_t*
  *
  * Note: the engine is single-threaded by design. An earlier multi-threaded
@@ -20,6 +21,8 @@ typedef struct gol_s gol_t;
  * gain, so threading was removed for clarity.
  */
 gol_t* gol_new(size_t width, size_t height, const uint8_t* initial_state);
+
+gol_t* gol_new_random(size_t width, size_t height, uint32_t seed);
 
 void gol_free(gol_t* game);
 
