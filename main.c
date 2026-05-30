@@ -199,13 +199,15 @@ static int apply_drag(render_t* r, int dx_px, int dy_px, int vx0, int vy0)
 static void usage(const char* prog)
 {
     fprintf(stderr,
-        "Usage: %s -w <width> -h <height> [-t <frames>]\n"
+        "Usage: %s -w <width> -h <height> [-t <frames>] [-j <workers>]\n"
         "  -w W       grid width  (required)\n"
         "  -h H       grid height (required)\n"
         "  -t FRAMES  speed-test mode: run FRAMES steps as fast as\n"
         "             possible, render only the final state, print FPS.\n"
         "             Without -t, runs in normal mode at ~2 steps/sec,\n"
         "             rendering every frame. Press any key to quit.\n"
+        "  -j N       number of worker threads (default 0 = no pool,\n"
+        "             single-threaded on the calling thread).\n"
         "  Render is capped to %dx%d cells; drag with left mouse button\n"
         "  to pan the viewport on larger grids.\n",
         prog, VIEW_MAX, VIEW_MAX);
@@ -218,11 +220,12 @@ static void usage(const char* prog)
 int main(int argc, char** argv)
 {
     size_t width = 0, height = 0;
+    size_t worker_count = 0;
     int    speed_test = 0;
     long   frames_arg = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "w:h:t:")) != -1)
+    while ((opt = getopt(argc, argv, "w:h:t:j:")) != -1)
     {
         long v;
         switch (opt)
@@ -242,6 +245,11 @@ int main(int argc, char** argv)
             if (frames_arg <= 0) { usage(argv[0]); return 1; }
             speed_test = 1;
             break;
+        case 'j':
+            v = strtol(optarg, NULL, 10);
+            if (v < 0) { usage(argv[0]); return 1; }
+            worker_count = (size_t)v;
+            break;
         default:
             usage(argv[0]);
             return 1;
@@ -254,7 +262,7 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    gol_t* game = gol_new_random(width, height, (uint32_t)time(NULL));
+    gol_t* game = gol_new_random(width, height, (uint32_t)time(NULL), worker_count);
     if (!game)
     {
         fprintf(stderr, "gol_new_random failed\n");
@@ -278,8 +286,9 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    printf("Grid: %zux%zu  view: %dx%d  scale: %dpx/cell  window: %dx%d  mode: %s\n",
+    printf("Grid: %zux%zu  view: %dx%d  scale: %dpx/cell  window: %dx%d  workers: %zu  mode: %s\n",
            width, height, r.view_w, r.view_h, r.scale, r.win_w, r.win_h,
+           worker_count,
            speed_test ? "speed-test" : "normal");
 
     /* Drag state */

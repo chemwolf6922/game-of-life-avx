@@ -4,6 +4,8 @@
 #include <string.h>
 #include <immintrin.h>
 #include <stdbool.h>
+#include <pthread.h>
+#include <semaphore.h>
 
 /**
  * @brief Bit-packed AVX2 layout. One bit per cell.
@@ -27,15 +29,30 @@
  *
  * Top and bottom rows of each block are zero (Z padding).
  *
- * The engine is single-threaded. A multi-threaded version using a worker
- * pool with a 2-phase barrier existed earlier; at ~40 us per step on a
- * 2000x1000 grid the futex-based sync overhead dominated any parallel
- * gain, so it was removed.
+ * Optional worker pool: gol_new* takes a worker_count. 0 disables threading
+ * entirely (no pthread_create at all). >=1 spawns that many workers that
+ * sync with the main thread via per-worker `start` semaphores and a shared
+ * `done` semaphore (two phases per step: kernel, then paddings).
  */
 
 #define LANE_DATA   62                  /* data bits per 64-bit lane */
 #define BLOCK_DATA  (LANE_DATA * 4)     /* = 248: data cells per block */
 #define ROW_BYTES   32
+
+typedef enum gol_phase_e
+{
+    GOL_PHASE_UPDATE_BLOCKS = 0,
+    GOL_PHASE_UPDATE_PADDINGS = 1,
+} gol_phase_t;
+
+typedef struct gol_worker_s
+{
+    pthread_t tid;
+    struct gol_s* game;
+    sem_t start;        /* main posts here to wake this specific worker */
+    size_t start_block;
+    size_t end_block;
+} gol_worker_t;
 
 struct gol_s
 {
@@ -43,6 +60,12 @@ struct gol_s
     size_t height;
     size_t block_size;
     size_t block_count;
+    /* Worker pool (NULL/0 when worker_count == 0). */
+    size_t worker_count;
+    gol_worker_t* workers;
+    sem_t done;         /* workers post here on phase completion */
+    bool stop;
+    gol_phase_t phase;
     /* Mask of valid data bits for the LAST block. Applied in the kernel so
        cells in the partially-used tail can never come alive. Stored as 4 u64
        rather than __m256i because malloc only guarantees 16-byte alignment
@@ -53,6 +76,7 @@ struct gol_s
 
 static void gol_update_block(gol_t* game, size_t i);
 static void gol_update_paddings(gol_t* game, size_t i);
+static void* gol_worker_main(void* arg);
 
 static inline uint64_t* row_lanes(uint8_t* block, size_t row_idx)
 {
@@ -66,7 +90,8 @@ static inline const uint64_t* row_lanes_c(const uint8_t* block, size_t row_idx)
 typedef int (*cell_init_fn)(void* ctx, size_t x, size_t y);
 
 static gol_t* gol_new_with_fn(size_t width, size_t height,
-                              cell_init_fn fn, void* ctx)
+                              cell_init_fn fn, void* ctx,
+                              size_t worker_count)
 {
     if (width == 0 || height == 0)
         return NULL;
@@ -119,6 +144,77 @@ static gol_t* gol_new_with_fn(size_t width, size_t height,
     for (size_t i = 0; i < block_count; i++)
         gol_update_paddings(game, i);
 
+    /* No threading requested -- done. */
+    if (worker_count == 0)
+        return game;
+
+    /* Cap workers at block_count (no point spawning more than there is work). */
+    if (worker_count > block_count)
+        worker_count = block_count;
+    game->worker_count = worker_count;
+
+    if (sem_init(&game->done, 0, 0) != 0)
+    {
+        game->worker_count = 0;
+        gol_free(game);
+        return NULL;
+    }
+
+    game->workers = (gol_worker_t*)calloc(worker_count, sizeof(gol_worker_t));
+    if (!game->workers)
+    {
+        sem_destroy(&game->done);
+        game->worker_count = 0;
+        gol_free(game);
+        return NULL;
+    }
+
+    /* Partition block range across workers (static, near-equal slices). */
+    size_t per = block_count / worker_count;
+    size_t rem = block_count % worker_count;
+    size_t cursor = 0;
+    for (size_t t = 0; t < worker_count; t++)
+    {
+        size_t take = per + (t < rem ? 1 : 0);
+        game->workers[t].game = game;
+        game->workers[t].start_block = cursor;
+        game->workers[t].end_block = cursor + take;
+        cursor += take;
+        if (sem_init(&game->workers[t].start, 0, 0) != 0)
+        {
+            for (size_t k = 0; k < t; k++)
+                sem_destroy(&game->workers[k].start);
+            sem_destroy(&game->done);
+            free(game->workers);
+            game->workers = NULL;
+            game->worker_count = 0;
+            gol_free(game);
+            return NULL;
+        }
+    }
+
+    for (size_t t = 0; t < worker_count; t++)
+    {
+        if (pthread_create(&game->workers[t].tid, NULL,
+                           gol_worker_main, &game->workers[t]) != 0)
+        {
+            /* Tell already-spawned workers to stop, then clean up. */
+            game->stop = true;
+            for (size_t k = 0; k < t; k++)
+                sem_post(&game->workers[k].start);
+            for (size_t k = 0; k < t; k++)
+                pthread_join(game->workers[k].tid, NULL);
+            for (size_t k = 0; k < worker_count; k++)
+                sem_destroy(&game->workers[k].start);
+            sem_destroy(&game->done);
+            free(game->workers);
+            game->workers = NULL;
+            game->worker_count = 0;
+            gol_free(game);
+            return NULL;
+        }
+    }
+
     return game;
 }
 
@@ -139,31 +235,65 @@ static int cell_random(void* ctx, size_t x, size_t y)
     return (rand() & 3) == 0;   /* ~25% alive */
 }
 
-gol_t* gol_new(size_t width, size_t height, const uint8_t* initial_state)
+gol_t* gol_new(size_t width, size_t height, const uint8_t* initial_state,
+               size_t worker_count)
 {
     if (!initial_state)
         return NULL;
     buf_ctx_t ctx = { initial_state, width };
-    return gol_new_with_fn(width, height, cell_from_buf, &ctx);
+    return gol_new_with_fn(width, height, cell_from_buf, &ctx, worker_count);
 }
 
-gol_t* gol_new_random(size_t width, size_t height, uint32_t seed)
+gol_t* gol_new_random(size_t width, size_t height, uint32_t seed,
+                      size_t worker_count)
 {
     srand(seed);
-    return gol_new_with_fn(width, height, cell_random, NULL);
+    return gol_new_with_fn(width, height, cell_random, NULL, worker_count);
 }
 
 void gol_free(gol_t* game)
 {
+    if (!game)
+        return;
+    if (game->worker_count > 0 && game->workers)
+    {
+        game->stop = true;
+        for (size_t t = 0; t < game->worker_count; t++)
+            sem_post(&game->workers[t].start);
+        for (size_t t = 0; t < game->worker_count; t++)
+            pthread_join(game->workers[t].tid, NULL);
+        for (size_t t = 0; t < game->worker_count; t++)
+            sem_destroy(&game->workers[t].start);
+        sem_destroy(&game->done);
+        free(game->workers);
+    }
     free(game);
 }
 
 void gol_step(gol_t* game)
 {
-    for (size_t i = 0; i < game->block_count; i++)
-        gol_update_block(game, i);
-    for (size_t i = 0; i < game->block_count; i++)
-        gol_update_paddings(game, i);
+    if (game->worker_count == 0)
+    {
+        for (size_t i = 0; i < game->block_count; i++)
+            gol_update_block(game, i);
+        for (size_t i = 0; i < game->block_count; i++)
+            gol_update_paddings(game, i);
+        return;
+    }
+
+    /* Phase 0: kernel. Post to each worker, wait for N completions. */
+    game->phase = GOL_PHASE_UPDATE_BLOCKS;
+    for (size_t t = 0; t < game->worker_count; t++)
+        sem_post(&game->workers[t].start);
+    for (size_t t = 0; t < game->worker_count; t++)
+        sem_wait(&game->done);
+
+    /* Phase 1: paddings. Same dance. */
+    game->phase = GOL_PHASE_UPDATE_PADDINGS;
+    for (size_t t = 0; t < game->worker_count; t++)
+        sem_post(&game->workers[t].start);
+    for (size_t t = 0; t < game->worker_count; t++)
+        sem_wait(&game->done);
 }
 
 int gol_get_state(const gol_t* game, uint8_t* buffer, size_t buffer_size)
@@ -321,5 +451,28 @@ static void gol_update_paddings(gol_t* game, size_t block_index)
             row[3] |= ((rrow[0] >> 1) & 1ULL) << 63; /* lane 3 bit 63 <- right's lane 0 bit 1 */
         }
         /* If no right neighbour, lane 3 bit 63 stays 0 (already cleared). */
+    }
+}
+
+static void* gol_worker_main(void* arg)
+{
+    gol_worker_t* w = (gol_worker_t*)arg;
+    gol_t* game = w->game;
+    for (;;)
+    {
+        sem_wait(&w->start);
+        if (game->stop)
+            return NULL;
+        if (game->phase == GOL_PHASE_UPDATE_BLOCKS)
+        {
+            for (size_t i = w->start_block; i < w->end_block; i++)
+                gol_update_block(game, i);
+        }
+        else
+        {
+            for (size_t i = w->start_block; i < w->end_block; i++)
+                gol_update_paddings(game, i);
+        }
+        sem_post(&game->done);
     }
 }

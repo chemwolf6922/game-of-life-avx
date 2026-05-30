@@ -13,16 +13,16 @@ typedef struct gol_s gol_t;
  * @param initial_state One byte per cell; non-zero means alive. Must not be NULL;
  *                      use gol_new_random for a randomly-initialised grid without
  *                      materialising a width*height byte buffer.
+ * @param worker_count  Number of worker threads. 0 = no threads (runs entirely
+ *                      on the calling thread, no pool is created). >=1 spawns
+ *                      that many workers; capped internally at block_count.
  * @return gol_t*
- *
- * Note: the engine is single-threaded by design. An earlier multi-threaded
- * version existed, but at the current per-step cost (~40 us on a 2000x1000
- * grid) the fixed sync overhead of futex-based wakes dominates any parallel
- * gain, so threading was removed for clarity.
  */
-gol_t* gol_new(size_t width, size_t height, const uint8_t* initial_state);
+gol_t* gol_new(size_t width, size_t height, const uint8_t* initial_state,
+               size_t worker_count);
 
-gol_t* gol_new_random(size_t width, size_t height, uint32_t seed);
+gol_t* gol_new_random(size_t width, size_t height, uint32_t seed,
+                      size_t worker_count);
 
 void gol_free(gol_t* game);
 
